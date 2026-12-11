@@ -1,0 +1,8 @@
+.sessao/
+downloads/
+.venv/
+__pycache__/
+# Nunca versionar sessões ou cookies de login
+*cookies*.txt
+cookies.json
+_relatorios/
