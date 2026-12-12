@@ -402,7 +402,7 @@ class Baixador:
         for tentativa in range(len(esperas) + 1):
             try:
                 with YoutubeDL(opcoes) as ydl:
-                    ydl.download([url])
+                    ydl.download([_url_player_vimeo(url)])
                 break
             except DownloadError as e:
                 msg = str(e)
@@ -650,6 +650,15 @@ def _completar_url(url: str) -> str:
 def _eh_google(url: str) -> bool:
     host = urlsplit(url).netloc.lower()
     return host in ("drive.google.com", "docs.google.com") or host.endswith(".googleusercontent.com")
+
+
+def _url_player_vimeo(url: str) -> str:
+    """vimeo.com/<id>/<hash> exige login no yt-dlp; o mesmo vídeo no endereço do player, não."""
+    m = re.match(r"https?://(?:www\.)?vimeo\.com/(\d+)(?:/(\w+))?/?(?:[?#]|$)", url)
+    if not m:
+        return url
+    codigo = m.group(2) or next((h for h in re.findall(r"[?&]h=(\w+)", url)), "")
+    return f"https://player.vimeo.com/video/{m.group(1)}" + (f"?h={codigo}" if codigo else "")
 
 
 def _eh_video(url: str) -> bool:
