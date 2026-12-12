@@ -4,7 +4,7 @@ Você passa o link de uma disciplina (ou de uma unidade/aula) do Blackboard Ultr
 
 1. mapeia todo o conteúdo pela mesma API que a página do curso usa;
 2. recria a estrutura de pastas do curso (unidades → aulas), na ordem em que aparecem;
-3. baixa PDFs, slides (PPTX), documentos, áudios, vídeos (Vimeo, YouTube e outros que o yt-dlp suporta)
+3. baixa PDFs, slides (PPTX), documentos, áudios, vídeos (Vimeo, Zoom, Google Drive, YouTube e outros que o yt-dlp suporta)
    e páginas de texto; links externos vão para um arquivo `_links.md` em cada pasta;
 4. gera um **relatório** com tudo que foi baixado, ignorado ou que **falhou**, para você enviar ao Claude
    e o código ser melhorado.
@@ -43,6 +43,7 @@ Na pasta do projeto:
 - **Primeira vez:** abre uma janela do navegador. Faça o login no Blackboard nela; o programa percebe sozinho
   e continua. A sessão fica salva em `~/.bbdl/sessao` e as próximas execuções não pedem login enquanto ela valer.
 - **Saída:** `Downloads\Blackboard\<nome da disciplina>\` (mude com `--saida`).
+- **Link da disciplina:** fica em `_link-da-disciplina.txt`, na raiz da pasta de cada disciplina.
 - **Pode rodar de novo** quantas vezes quiser: o que já foi baixado é pulado. É assim que se completa
   um download interrompido ou que teve falhas.
 
@@ -56,7 +57,7 @@ Na pasta do projeto:
 | `--pausa-videos 45` | Segundos de pausa entre vídeos (padrão 45). Aumente se o Vimeo bloquear. |
 | `--ffmpeg <pasta>` | Pasta do ffmpeg, se ele não estiver no PATH. |
 | `--relogar` | Ignora a sessão salva e pede login de novo. |
-| `--login-google` | Abre o navegador para entrar na conta Google (gravações restritas do Drive). Basta uma vez. |
+| `--login-google` | Abre o navegador para entrar na conta Google (gravações restritas do Drive). Só é preciso na primeira vez ou para trocar de conta. |
 | `--cookies-google <arquivo>` | Alternativa ao anterior: um `cookies.txt` do Google exportado do seu navegador. |
 | `--cookies-do-navegador firefox` | Alternativa: o yt-dlp lê os cookies do Google direto do navegador. |
 
@@ -67,6 +68,10 @@ elas aparecem no relatório como falha "acesso restrito". Para baixá-las, rode 
 entre com a conta Google que tem acesso (normalmente a da instituição) na janela que abrir. Os cookies ficam em
 `~/.bbdl/sessao/google_cookies.txt` e são usados automaticamente nas próximas execuções.
 
+O Google encerra essa sessão depois de algumas horas. Quando isso acontece, o programa abre o navegador sozinho no
+meio da execução: se a conta ainda estiver conectada, a janela fecha em segundos; senão, faça o login nela.
+Com `--cookies-google` ou `--cookies-do-navegador` essa renovação não acontece: exporte os cookies de novo.
+
 Se o Google recusar o login nessa janela ("este navegador pode não ser seguro"), exporte os cookies do
 `drive.google.com` do seu navegador com uma extensão de "cookies.txt" e use `--cookies-google <arquivo>`.
 
@@ -74,6 +79,12 @@ O arquivo de cookies dá acesso à sua conta Google: não compartilhe e apague `
 
 Também funciona com o link de uma unidade ou aula: só aquela parte é baixada, mas no mesmo lugar em que
 ficaria num download completo.
+
+### Gravações no Zoom e materiais do Deduca
+
+- **Zoom:** links de gravação (`zoom.us/rec/...`) são baixados sem login. Os que exigem senha viram falha no relatório.
+- **Deduca** (`api-dstore.deduca.com.br`): e-books em PDF e videoaulas são baixados. Os e-books *interativos* só
+  funcionam no navegador, então ficam anotados em `_links.md`.
 
 ## Relatório e melhoria contínua
 
@@ -106,7 +117,7 @@ os vídeos já baixados são pulados.
 |---|---|
 | `baixar_disciplina.py` | Linha de comando, leitura do link, fluxo geral. |
 | `bbdl/sessao.py` | Login no navegador e sessão HTTP com os cookies. |
-| `bbdl/google.py` | Login no Google e cookies para o yt-dlp (gravações do Drive). |
+| `bbdl/google.py` | Login no Google, teste e renovação da sessão (gravações do Drive). |
 | `bbdl/blackboard.py` | Chamadas à API REST do Blackboard. |
 | `bbdl/baixador.py` | Tipos de conteúdo (`processar`), HTML dos documentos (`_processar_html`) e downloads. |
 | `bbdl/relatorio.py` | Relatório `.md`/`.json` e o mapa do curso. |

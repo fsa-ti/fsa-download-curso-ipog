@@ -7,12 +7,12 @@ Para ensinar o programa a lidar com um tipo novo de conteúdo, o ponto de entrad
 from __future__ import annotations
 
 import html as html_lib
-import http.cookiejar
 import json
 import mimetypes
 import re
 import time
 import traceback
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -20,9 +20,10 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from bs4 import BeautifulSoup
 
+from . import google
 from .blackboard import Blackboard
 from .relatorio import Item, Relatorio
-from .sessao import SessaoExpirada
+from .sessao import UA_PADRAO, SessaoExpirada
 from .util import log, nome_da_url, nome_do_cabecalho, nome_seguro, sem_query, titulo_generico
 
 CONTAINERS = {
@@ -54,6 +55,11 @@ ERROS_TEMPORARIOS = re.compile(
 )
 MAX_PROFUNDIDADE_HTML = 2
 URL_DOWNLOAD_DRIVE = "https://drive.usercontent.google.com/download"
+URL_PASTA_DRIVE = "https://drive.google.com/embeddedfolderview"
+# Reuniões ao vivo e contatos: só o link interessa, não há o que abrir.
+HOSTS_SO_LINK = ("meet.google.com", "wa.me", "api.whatsapp.com", "chat.whatsapp.com")
+# Biblioteca de materiais da IPOG: o link abre um PDF, um player de vídeo ou um e-book interativo.
+HOSTS_PLAYER = ("api-dstore.deduca.com.br",)
 
 
 @dataclass
@@ -65,6 +71,7 @@ class Opcoes:
     esperas_bloqueio: tuple = (300, 900, 1800)  # esperas quando o servidor de vídeo recusa
     ffmpeg: str | None = None
     cookies_google: str | None = None      # cookies.txt do Google, para gravações restritas do Drive
+    renovar_google: Callable[[], str] | None = None  # refaz o login do Google; devolve o cookies.txt
     cookies_navegador: str | None = None   # alternativa: o yt-dlp lê os cookies do navegador (ex.: firefox)
 
 
@@ -80,6 +87,7 @@ class Baixador:
         self.vistos: set[str] = set()
         self.nomes_usados: dict[str, str] = {}  # caminho sem extensão -> url que o ocupou
         self._google: requests.Session | None = None
+        self._google_falhou = False
         self.drive_feitos: dict[str, str] = {}  # id do arquivo no Drive -> onde foi salvo
 
     def _reservar(self, pasta: Path, nome: str, url: str) -> str:
@@ -183,15 +191,47 @@ class Baixador:
                            detalhe=_trecho_item(dado))
 
     def _item_link_externo(self, dado, item, pasta, titulo):
-        url = (dado.get("contentHandler") or {}).get("url", "")
+        url = _completar_url((dado.get("contentHandler") or {}).get("url", ""))
         if not url:
             self.rel.falha(item, "link externo sem URL", "campo contentHandler.url vazio", detalhe=_trecho_item(dado))
         elif _eh_video(url):
             self._baixar_video(url, pasta, titulo, item, referer=self.base + "/")
         elif urlsplit(url).path.lower().endswith(EXT_MIDIA + (".pdf", ".pptx", ".docx", ".xlsx", ".zip")):
             self._baixar_arquivo(url, pasta / nome_seguro(nome_da_url(url)), item, "arquivo de link externo")
-        else:
+        elif _id_pasta_drive(url):
+            self._baixar_pasta_drive(url, pasta, titulo, item)
+        elif not self._arquivo_atras_do_link(url, pasta, titulo, item):
             self._anotar_link(pasta, titulo, url, item)
+
+    def _arquivo_atras_do_link(self, url, pasta, titulo, item) -> bool:
+        """Links sem extensão que na verdade entregam um arquivo (PDF...) ou um player com um vídeo.
+        Devolve False quando é uma página comum, que só deve ser anotada."""
+        host = urlsplit(url).netloc.lower()
+        if host in HOSTS_SO_LINK or not url.startswith(("http://", "https://")):
+            return False
+        try:
+            with requests.get(url, headers={"User-Agent": UA_PADRAO}, stream=True, timeout=30) as r:
+                tipo = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                if r.status_code != 200 or not tipo:
+                    return False
+                if tipo not in ("text/html", "application/xhtml+xml"):
+                    ext = Path(urlsplit(r.url).path).suffix or mimetypes.guess_extension(tipo) or ""
+                    alvo = url
+                elif host in HOSTS_PLAYER:
+                    midia = BeautifulSoup(r.text, "html.parser").select_one("video[src], audio[src], source[src]")
+                    if not midia:
+                        return False  # e-book interativo: só funciona no navegador
+                    alvo = urljoin(r.url, midia["src"])
+                    ext = Path(urlsplit(alvo).path).suffix or ".mp4"
+                else:
+                    return False
+        except requests.RequestException:
+            return False
+        if ext.lower() in EXT_MIDIA and self.op.sem_videos:
+            self.rel.ignorado(item, "vídeo pulado (--sem-videos)", url=url)
+            return True
+        self._baixar_arquivo(alvo, pasta / f"{nome_seguro(titulo)}{ext}", item, f"arquivo {nome_seguro(titulo)}{ext}")
+        return True
 
     # ================================================================
     # Conteúdo HTML (corpo de documentos e páginas incorporadas)
@@ -209,7 +249,7 @@ class Baixador:
                 continue
             bruto = bruto.replace("@X@EmbeddedFile.requestUrlStub@X@", self.base + "/")
             bruto = bruto.replace("@X@EmbeddedFile.location@X@", "")
-            url = urljoin(url_base, bruto)
+            url = urljoin(url_base, _completar_url(bruto))
             chave = sem_query(url)
             if chave in self.vistos:
                 continue
@@ -326,8 +366,9 @@ class Baixador:
         if self.op.simular:
             self.rel.planejado(item, f"vídeo {destino.name}", url=url, destino=self._rel(destino))
             return
-        if _id_drive(url):
-            self._baixar_drive(url, pasta, nome, item)
+        if id_drive:
+            if not self._baixar_drive(url, pasta, nome, item):
+                del self.drive_feitos[id_drive]  # não dizer que um segundo link "já existe"
             return
 
         from yt_dlp import YoutubeDL
@@ -342,6 +383,7 @@ class Baixador:
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
+            "color": "no_color",
             "retries": 5,
             "fragment_retries": 10,
             "socket_timeout": 20,
@@ -396,26 +438,81 @@ class Baixador:
 
     def _sessao_google(self) -> requests.Session:
         if self._google is None:
-            s = requests.Session()
-            s.headers["User-Agent"] = self.s.http.headers.get("User-Agent", "Mozilla/5.0")
-            if self.op.cookies_google:
-                jar = http.cookiejar.MozillaCookieJar(self.op.cookies_google)
-                jar.load(ignore_discard=True, ignore_expires=True)
-                s.cookies = jar
-            elif self.op.cookies_navegador:
+            s = google.criar_sessao(self.op.cookies_google, self.s.http.headers.get("User-Agent"))
+            if not self.op.cookies_google and self.op.cookies_navegador:
                 from yt_dlp.cookies import extract_cookies_from_browser
                 s.cookies = extract_cookies_from_browser(self.op.cookies_navegador)
             self._google = s
         return self._google
 
-    def _baixar_drive(self, url, pasta: Path, nome: str, item):
+    def _renovar_google(self) -> bool:
+        """Abre o navegador para renovar o login do Google. Se não der certo, não insiste nesta execução."""
+        if self._google_falhou or not self.op.renovar_google:
+            return False
+        log("   🔑 O Google pediu login; abrindo o navegador para renovar a sessão...")
+        try:
+            self.op.cookies_google = self.op.renovar_google()
+        except RuntimeError as e:
+            log(f"   {e}")
+            self._google_falhou = True
+            return False
+        self._google = None
+        return True
+
+    def _get_google(self, url, **kw) -> requests.Response | None:
+        """GET com o login do Google, renovando-o se tiver vencido. None: continua pedindo login."""
+        for tentativa in range(2):
+            r = self._sessao_google().get(url, timeout=60, **kw)
+            if not google.pede_login(r):
+                return r
+            r.close()
+            if tentativa == 0 and not self._renovar_google():
+                return None
+        self._google_falhou = True
+        return None
+
+    def _falha_login_google(self, item, url):
+        self.rel.falha(item, "Google Drive: o login do Google venceu ou não foi feito; rode o programa de novo com "
+                             "--login-google", "o Google pediu login em vez de entregar o arquivo", url=url)
+
+    def _baixar_pasta_drive(self, url, pasta: Path, titulo, item):
+        """Link para uma pasta do Drive: baixa cada arquivo dela como "<título do link> - <fim do nome no
+        Drive>" (ex.: "... - Recording"). O nome completo lá é longo e tem barras."""
+        self._anotar_link(pasta, titulo, url, item)
+        if self.op.simular or self.op.sem_videos:
+            return
+        r = self._get_google(URL_PASTA_DRIVE, params={"id": _id_pasta_drive(url)})
+        if r is None:
+            self._falha_login_google(item, url)
+            return
+        sopa = BeautifulSoup(r.text, "html.parser")
+        achados = 0
+        for entrada in sopa.select(".flip-entry"):
+            link = entrada.find("a", href=True)
+            if not link:
+                continue
+            achados += 1
+            nome = entrada.select_one(".flip-entry-title")
+            fim = nome.get_text(strip=True).split(" - ")[-1] if nome else "arquivo"
+            rotulo = f"{titulo} - {re.sub(r'[.]\w{2,4}$', '', fim)[:40]}"
+            if _id_drive(link["href"]):
+                self._baixar_video(link["href"], pasta, rotulo, item, referer=url)
+            else:  # documentos do Google e subpastas não têm download direto
+                self._anotar_link(pasta, rotulo, link["href"], item)
+        if not achados:
+            self.rel.aviso(item, "pasta do Google Drive: não consegui listar arquivos nela; abra o link no navegador",
+                           url=url, detalhe=f"HTTP {r.status_code}: {sopa.get_text(' ', strip=True)[:500]}")
+
+    def _baixar_drive(self, url, pasta: Path, nome: str, item) -> bool:
         """Arquivo do Google Drive (gravações de aula). Usa o link de download do próprio Drive com o
         login do Google, porque o yt-dlp não consegue ler arquivos de acesso restrito. Retoma downloads
-        interrompidos a partir do arquivo .part."""
-        file_id = _id_drive(url)
+        interrompidos a partir do arquivo .part. Devolve True se o arquivo está no disco."""
+        r = self._get_google(URL_DOWNLOAD_DRIVE, stream=True,
+                             params={"id": _id_drive(url), "export": "download", "authuser": "0"})
+        if r is None:
+            self._falha_login_google(item, url)
+            return False
         s = self._sessao_google()
-        r = s.get(URL_DOWNLOAD_DRIVE, params={"id": file_id, "export": "download", "authuser": "0"},
-                  stream=True, timeout=60)
         tipo = (r.headers.get("Content-Type") or "").lower()
         if "text/html" in tipo:
             pagina = r.text
@@ -423,16 +520,15 @@ class Baixador:
             form = re.search(r'<form[^>]*action="([^"]+)"', pagina)
             if not form:
                 titulo = re.search(r"<title>(.*?)</title>", pagina, re.S)
-                sem_login = not (self.op.cookies_google or self.op.cookies_navegador)
-                dica = ("rode o programa com --login-google uma vez para entrar na sua conta Google"
-                        if sem_login else
-                        "a conta Google conectada não conseguiu baixar este arquivo (sem acesso, ou o dono "
-                        "bloqueou downloads); confira abrindo o link no navegador")
-                self.rel.falha(item, f"Google Drive: {dica}",
+                bloqueado = re.search(r"propriet[áa]rio não deu permissão|owner hasn.t given you permission", pagina)
+                motivo = ("o dono do arquivo não permite download; dá para ver só no navegador" if bloqueado else
+                          "a conta Google conectada não conseguiu baixar este arquivo (provavelmente sem acesso); "
+                          "confira abrindo o link no navegador")
+                self.rel.falha(item, f"Google Drive: {motivo}",
                                f"o Drive devolveu uma página em vez do arquivo: "
                                f"{(titulo.group(1).strip() if titulo else '')[:120]}",
                                url=url, detalhe=re.sub(r"<[^>]+>", " ", pagina)[:800])
-                return
+                return False
             campos = dict(re.findall(r'<input[^>]*name="([^"]+)"[^>]*value="([^"]*)"', pagina))
             r = s.get(html_lib.unescape(form.group(1)), params=campos, stream=True, timeout=60)
             tipo = (r.headers.get("Content-Type") or "").lower()
@@ -440,14 +536,14 @@ class Baixador:
             if r.status_code != 200 or "text/html" in tipo:
                 self.rel.falha(item, "Google Drive: download recusado",
                                f"HTTP {r.status_code}, tipo {tipo or '?'}", url=url)
-                return
+                return False
             nome_drive = nome_do_cabecalho(r.headers.get("Content-Disposition")) or ""
             ext = Path(nome_drive).suffix or mimetypes.guess_extension(tipo.split(";")[0]) or ".mp4"
             tamanho = int(r.headers.get("Content-Length") or 0)
             destino = pasta / f"{nome}{ext}"
             if _existe(destino):
                 self.rel.existente(item, f"{destino.name} (já existia)", destino=self._rel(destino))
-                return
+                return True
             pasta.mkdir(parents=True, exist_ok=True)
             parcial = destino.with_name(destino.name + ".part")
             ja = parcial.stat().st_size if parcial.exists() else 0
@@ -476,16 +572,19 @@ class Baixador:
             except Exception as e:  # noqa: BLE001
                 self.rel.falha(item, f"Google Drive: {destino.name} interrompido (rode de novo para retomar)",
                                _resumo_erro(e), url=url)
-                return
+                return False
             finally:
                 if resposta is not r:
                     resposta.close()
             if tamanho and parcial.stat().st_size != tamanho:
                 self.rel.falha(item, f"Google Drive: {destino.name} incompleto (rode de novo para retomar)",
                                f"{parcial.stat().st_size} de {tamanho} bytes", url=url)
-                return
+                return False
             parcial.replace(destino)
             self.rel.ok(item, f"gravação {destino.name}", destino=self._rel(destino), url=url)
+            if self.op.renovar_google:  # só o arquivo de cookies do programa, nunca um do usuário
+                google.salvar_sessao(s)
+            return True
 
     # ================================================================
     # Arquivos auxiliares
@@ -537,6 +636,17 @@ def _id_drive(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _id_pasta_drive(url: str) -> str | None:
+    m = re.search(r"/folders/([\w-]{10,})", url) if _eh_google(url) else None
+    return m.group(1) if m else None
+
+
+def _completar_url(url: str) -> str:
+    """Alguns links são cadastrados no curso sem o "https://" (ex.: "ipog-edu-br.zoom.us/rec/...")."""
+    url = (url or "").strip()
+    return f"https://{url}" if re.match(r"(?:[\w-]+\.)+(?:us|com|br|net|org|be|me)/", url, re.I) else url
+
+
 def _eh_google(url: str) -> bool:
     host = urlsplit(url).netloc.lower()
     return host in ("drive.google.com", "docs.google.com") or host.endswith(".googleusercontent.com")
@@ -547,6 +657,8 @@ def _eh_video(url: str) -> bool:
     host = partes.netloc.lower()
     if host in ("drive.google.com", "docs.google.com") and "/file/d/" in partes.path:
         return True  # gravações de aula no Google Drive (o yt-dlp baixa se o link for público)
+    if host == "zoom.us" or host.endswith(".zoom.us"):
+        return partes.path.startswith("/rec/")  # gravação; os outros links do Zoom são reuniões ao vivo
     return any(host == h or host.endswith("." + h) for h in HOSTS_VIDEO)
 
 

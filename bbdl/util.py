@@ -9,6 +9,8 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 _INVALIDOS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿️‍]")
 _QUERY = re.compile(r"\?[^\s\"'<>)\]]*")
+_DATA_FINAL = re.compile(r" - \d{1,2}-\d{1,2}-\d{2,4}$")
+_VIDEO_YT = re.compile(r"[?&](v=[\w-]{11})(?![\w-])")
 _COOKIE = re.compile(r"(?i)\b(BbRouter|JSESSIONID|AWSELB\w*|s_session_id|xsrf\w*)=[^;\s\"']+")
 
 # Títulos que o Blackboard dá a documentos sem nome próprio: nesses casos
@@ -24,8 +26,17 @@ def nome_seguro(texto: str | None, limite: int = 120) -> str:
     t = _INVALIDOS.sub("-", t)                 # / \ | e caracteres de controle
     t = re.sub(r"\s+", " ", t)
     t = re.sub(r"(\s-\s)+", " - ", t).strip(" .-")
-    t = t[:limite].rstrip(" .")
-    return t or "sem-nome"
+    return encurtar(t, limite) or "sem-nome"
+
+
+def encurtar(nome: str, limite: int) -> str:
+    """Corta o nome sem perder a data do final ("... - 13-10-26"), que diferencia as aulas gravadas."""
+    if len(nome) <= limite:
+        return nome
+    data = _DATA_FINAL.search(nome)
+    if not data:
+        return nome[:limite].rstrip(" .")
+    return nome[: limite - len(data.group(0))].rstrip(" .-") + data.group(0)
 
 
 def titulo_generico(titulo: str | None) -> bool:
@@ -41,7 +52,12 @@ def higienizar(texto: str | None) -> str:
     """Remove query strings (tokens de acesso) e cookies de um texto para o relatório."""
     if not texto:
         return ""
-    return _COOKIE.sub(r"\1=<removido>", _QUERY.sub("?…", str(texto)))
+
+    def query(m: re.Match) -> str:
+        video = _VIDEO_YT.search(m.group(0))  # o id do vídeo no YouTube não é segredo e identifica a falha
+        return f"?{video.group(1)}" if video else "?…"
+
+    return _COOKIE.sub(r"\1=<removido>", _QUERY.sub(query, str(texto)))
 
 
 def nome_do_cabecalho(content_disposition: str | None) -> str | None:

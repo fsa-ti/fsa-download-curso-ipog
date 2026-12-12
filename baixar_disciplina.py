@@ -32,6 +32,7 @@ from bbdl.util import configurar_console, log, nome_seguro
 PASTA_SAIDA_PADRAO = Path.home() / "Downloads" / "Blackboard"
 PASTA_SESSAO = Path.home() / ".bbdl" / "sessao"  # cookies do login e perfil do navegador
 ARQ_COOKIES_GOOGLE = PASTA_SESSAO / "google_cookies.txt"
+ARQ_LINK = "_link-da-disciplina.txt"
 
 
 def analisar_link(link: str) -> tuple[str, str, str | None]:
@@ -43,7 +44,13 @@ def analisar_link(link: str) -> tuple[str, str, str | None]:
     if not m:
         raise SystemExit("Não encontrei o id do curso no link (algo como /courses/_12345_1/).")
     resto = re.findall(r"_\d+_\d+", m.group(2))
-    return f"{p.scheme}://{p.netloc}", m.group(1), (resto[-1] if resto else None)
+    return f"https://{p.netloc}", m.group(1), (resto[-1] if resto else None)
+
+
+def gravar_link(raiz: Path, base: str, curso_id: str) -> None:
+    """Deixa na raiz da disciplina o link dela, para usar de novo depois."""
+    raiz.mkdir(parents=True, exist_ok=True)
+    (raiz / ARQ_LINK).write_text(f"{base}/ultra/courses/{curso_id}/outline\n", encoding="utf-8")
 
 
 def ancestrais(bb: Blackboard, curso_id: str, dado: dict) -> list[dict]:
@@ -96,11 +103,18 @@ def main() -> int:
     nome_curso = nome_seguro(curso.get("name") or curso.get("courseId") or curso_id)
     raiz = Path(args.saida).resolve() / nome_curso
     log(f"Disciplina: {curso.get('name')}\nSalvando em: {raiz}\n")
+    gravar_link(raiz, base, curso_id)
 
     cookies_google = args.cookies_google
-    if args.login_google:
+
+    def renovar_google() -> str:
         login_google(PASTA_SESSAO, ARQ_COOKIES_GOOGLE)
-        cookies_google = str(ARQ_COOKIES_GOOGLE)
+        return str(ARQ_COOKIES_GOOGLE)
+
+    # Com cookies fornecidos pelo usuário, o programa não troca o login por conta própria.
+    renovar = None if args.cookies_google or args.cookies_do_navegador else renovar_google
+    if args.login_google:
+        cookies_google = renovar_google()
     elif not cookies_google and ARQ_COOKIES_GOOGLE.exists():
         cookies_google = str(ARQ_COOKIES_GOOGLE)
         log("Usando o login do Google salvo para as gravações do Drive.")
@@ -110,7 +124,7 @@ def main() -> int:
     rel = Relatorio(pasta_saida=raiz, link_inicial=args.link)
     op = Opcoes(simular=args.so_mapear, sem_videos=args.sem_videos, qualidade=args.qualidade,
                 pausa_videos=args.pausa_videos, ffmpeg=args.ffmpeg, cookies_google=cookies_google,
-                cookies_navegador=args.cookies_do_navegador)
+                renovar_google=renovar, cookies_navegador=args.cookies_do_navegador)
     baixador = Baixador(bb, curso_id, raiz, rel, op)
 
     try:
