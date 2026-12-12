@@ -50,7 +50,7 @@ HOSTS_VIDEO = (
 EXT_MIDIA = (".mp4", ".m4v", ".mov", ".webm", ".mkv", ".mp3", ".m4a", ".wav", ".ogg", ".aac")
 ERROS_TEMPORARIOS = re.compile(
     r"HTTP Error (429|500|502|503|504)|timed out|Read timed out|Connection (reset|aborted)|"
-    r"Remote end closed|IncompleteRead",
+    r"Remote end closed|IncompleteRead|Failed to resolve|getaddrinfo|fragment \d+ not found",
     re.I,
 )
 MAX_PROFUNDIDADE_HTML = 2
@@ -386,6 +386,9 @@ class Baixador:
             "color": "no_color",
             "retries": 5,
             "fragment_retries": 10,
+            "retry_sleep_functions": {"http": lambda n: min(2 ** n, 30), "fragment": lambda n: min(2 ** n, 30)},
+            # O padrão do yt-dlp é pular os pedaços que falharam, o que deixa buracos no vídeo sem avisar.
+            "skip_unavailable_fragments": False,
             "socket_timeout": 20,
             "concurrent_fragment_downloads": 4,
         }
