@@ -88,6 +88,7 @@ class Baixador:
         self.nomes_usados: dict[str, str] = {}  # caminho sem extensão -> url que o ocupou
         self._google: requests.Session | None = None
         self._google_falhou = False
+        self._conta_google = "0"  # índice da conta Google (authuser) usada nos downloads do Drive
         self.drive_feitos: dict[str, str] = {}  # id do arquivo no Drive -> onde foi salvo
 
     def _reservar(self, pasta: Path, nome: str, url: str) -> str:
@@ -506,15 +507,39 @@ class Baixador:
             self.rel.aviso(item, "pasta do Google Drive: não consegui listar arquivos nela; abra o link no navegador",
                            url=url, detalhe=f"HTTP {r.status_code}: {sopa.get_text(' ', strip=True)[:500]}")
 
+    def _conta_com_acesso(self, id_drive: str) -> str | None:
+        """Índice (authuser) da conta conectada que tem acesso ao arquivo. Com várias contas no mesmo
+        navegador, o Drive escolhe sozinho ao abrir o link de visualização e redireciona para /u/<n>/."""
+        try:
+            r = self._get_google(f"https://drive.google.com/file/d/{id_drive}/view")
+        except requests.RequestException:
+            return None
+        if r is None:
+            return None
+        r.close()
+        m = re.search(r"/u/(\d+)/", urlsplit(r.url).path)
+        return m.group(1) if m else None
+
     def _baixar_drive(self, url, pasta: Path, nome: str, item) -> bool:
         """Arquivo do Google Drive (gravações de aula). Usa o link de download do próprio Drive com o
         login do Google, porque o yt-dlp não consegue ler arquivos de acesso restrito. Retoma downloads
         interrompidos a partir do arquivo .part. Devolve True se o arquivo está no disco."""
-        r = self._get_google(URL_DOWNLOAD_DRIVE, stream=True,
-                             params={"id": _id_drive(url), "export": "download", "authuser": "0"})
-        if r is None:
-            self._falha_login_google(item, url)
-            return False
+        id_drive = _id_drive(url)
+        for _ in range(2):
+            r = self._get_google(URL_DOWNLOAD_DRIVE, stream=True,
+                                 params={"id": id_drive, "export": "download", "authuser": self._conta_google})
+            if r is None:
+                self._falha_login_google(item, url)
+                return False
+            if r.status_code != 403:
+                break
+            # Com várias contas Google no navegador, a do índice atual pode não ter acesso ao arquivo.
+            conta = self._conta_com_acesso(id_drive)
+            if conta is None or conta == self._conta_google:
+                break
+            r.close()
+            log(f"   👤 usando a conta Google nº {conta} do navegador, que tem acesso às gravações")
+            self._conta_google = conta
         s = self._sessao_google()
         tipo = (r.headers.get("Content-Type") or "").lower()
         if "text/html" in tipo:
