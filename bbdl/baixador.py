@@ -9,7 +9,10 @@ from __future__ import annotations
 import html as html_lib
 import json
 import mimetypes
+import hashlib
 import re
+import shutil
+import tempfile
 import time
 import traceback
 from collections.abc import Callable
@@ -376,10 +379,13 @@ class Baixador:
         from yt_dlp.utils import DownloadError
 
         q = self.op.qualidade
+        temp = _pasta_temporaria_video(pasta / nome_seguro(nome))
         opcoes = {
             "format": f"bv*[height<={q}]+ba/b[height<={q}]/bv*+ba/b",
             "merge_output_format": "mp4",
-            "outtmpl": str(pasta / nome_seguro(nome)) + ".%(ext)s",
+            "outtmpl": nome_seguro(nome) + ".%(ext)s",
+            # Baixa e junta na pasta temporária curta; só o vídeo pronto vai para a pasta da aula.
+            "paths": {"home": str(pasta), "temp": str(temp)},
             "http_headers": {"Referer": referer},
             "quiet": True,
             "no_warnings": True,
@@ -411,6 +417,7 @@ class Baixador:
             except DownloadError as e:
                 msg = str(e)
                 _limpar_parciais(pasta, nome_seguro(nome))
+                shutil.rmtree(temp, ignore_errors=True)
                 if iframe_desconhecido and "Unsupported URL" in msg:
                     pasta_vazia_remover(pasta)
                     self.rel.nao_suportado(
@@ -432,6 +439,10 @@ class Baixador:
                                  "--login-google uma vez para entrar na sua conta Google")
                 self.rel.falha(item, acao, msg, url=url)
                 return
+            except Exception:
+                shutil.rmtree(temp, ignore_errors=True)  # não deixar vídeos de centenas de MB no Temp
+                raise
+        shutil.rmtree(temp, ignore_errors=True)
         final = _video_existente(pasta, nome_seguro(nome))
         if final:
             self.rel.ok(item, f"vídeo {final.name}", destino=self._rel(final), url=url)
@@ -729,6 +740,13 @@ def _video_existente(pasta: Path, nome: str) -> Path | None:
     return None
 
 
+def _pasta_temporaria_video(destino: Path) -> Path:
+    """Pasta curta para os arquivos temporários do yt-dlp. Os nomes deles (".fhls-...-Original.mp4.part-Frag13.part")
+    somam uns 60 caracteres e, dentro das pastas das aulas, passavam do limite de 260 do Windows."""
+    chave = hashlib.sha1(str(destino).encode("utf-8")).hexdigest()[:10]
+    return Path(tempfile.gettempdir()) / "bbdl" / chave
+
+
 def _limpar_parciais(pasta: Path, nome: str) -> None:
     if not pasta.exists():
         return
@@ -736,7 +754,10 @@ def _limpar_parciais(pasta: Path, nome: str) -> None:
         if arq.name.startswith(nome + ".") and (
             arq.name.endswith((".part", ".ytdl")) or re.search(r"\.f[\w-]+\.\w+$", arq.name) or ".part-Frag" in arq.name
         ):
-            arq.unlink(missing_ok=True)
+            try:
+                arq.unlink(missing_ok=True)
+            except PermissionError:  # o yt-dlp ainda pode estar com ele aberto; fica para a próxima execução
+                pass
 
 
 def pasta_vazia_remover(pasta: Path) -> None:
