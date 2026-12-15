@@ -501,22 +501,61 @@ class Baixador:
             self._falha_login_google(item, url)
             return
         sopa = BeautifulSoup(r.text, "html.parser")
-        achados = 0
+        entradas = []
         for entrada in sopa.select(".flip-entry"):
             link = entrada.find("a", href=True)
-            if not link:
-                continue
+            if link:
+                nome = entrada.select_one(".flip-entry-title")
+                entradas.append((link["href"], nome.get_text(strip=True) if nome else "arquivo"))
+        if not entradas:  # com várias contas no navegador essa listagem só redireciona; usa a página da pasta
+            entradas = self._listar_pasta_drive(_id_pasta_drive(url))
+        achados = 0
+        for href, nome in entradas:
             achados += 1
-            nome = entrada.select_one(".flip-entry-title")
-            fim = nome.get_text(strip=True).split(" - ")[-1] if nome else "arquivo"
+            fim = nome.split(" - ")[-1]
             rotulo = f"{titulo} - {re.sub(r'[.]\w{2,4}$', '', fim)[:40]}"
-            if _id_drive(link["href"]):
-                self._baixar_video(link["href"], pasta, rotulo, item, referer=url)
+            if _id_drive(href):
+                self._baixar_video(href, pasta, rotulo, item, referer=url)
             else:  # documentos do Google e subpastas não têm download direto
-                self._anotar_link(pasta, rotulo, link["href"], item)
+                self._anotar_link(pasta, rotulo, href, item)
         if not achados:
             self.rel.aviso(item, "pasta do Google Drive: não consegui listar arquivos nela; abra o link no navegador",
                            url=url, detalhe=f"HTTP {r.status_code}: {sopa.get_text(' ', strip=True)[:500]}")
+
+    def _listar_pasta_drive(self, id_pasta: str) -> list[tuple[str, str]]:
+        """Arquivos da pasta (link, nome) lidos da página da pasta no Drive, tentando cada conta conectada
+        até achar uma com acesso. Os dados vêm num JSON embutido no HTML, com aspas e barras escapadas."""
+        contas = [self._conta_google] + [str(n) for n in range(6) if str(n) != self._conta_google]
+        for conta in contas:
+            try:
+                r = self._get_google(f"https://drive.google.com/drive/u/{conta}/folders/{id_pasta}")
+            except requests.RequestException:
+                return []
+            if r is None:
+                return []
+            if r.status_code != 200:
+                continue
+            texto = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), r.text)
+            texto = texto.replace('\\"', '"').replace("\\/", "/")
+            achados, vistos = [], set()
+            padrao = r'\["([\w-]{25,60})",\["' + re.escape(id_pasta) + r'"\],"([^"]+)","([^"]+)"'
+            for m in re.finditer(padrao, texto):
+                arq_id, nome, tipo = m.groups()
+                if arq_id in vistos:
+                    continue
+                vistos.add(arq_id)
+                if tipo.startswith("application/vnd.google-apps"):  # sem download direto: vira link
+                    caminho = {"document": "document/d", "spreadsheet": "spreadsheets/d",
+                               "presentation": "presentation/d"}.get(tipo.rsplit(".", 1)[-1])
+                    href = (f"https://docs.google.com/{caminho}/{arq_id}/edit" if caminho else
+                            f"https://drive.google.com/drive/folders/{arq_id}")
+                else:
+                    href = f"https://drive.google.com/file/d/{arq_id}/view"
+                achados.append((href, nome))
+            if achados:
+                self._conta_google = conta
+                return achados
+        return []
 
     def _conta_com_acesso(self, id_drive: str) -> str | None:
         """Índice (authuser) da conta conectada que tem acesso ao arquivo. Com várias contas no mesmo
